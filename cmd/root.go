@@ -127,12 +127,18 @@ var rootCmd = &cobra.Command{
 			if chiaRootSet {
 				syncCmd.Env = append(syncCmd.Env, fmt.Sprintf("CHIA_ROOT=%s", chiaRoot))
 			}
-			_, err = syncCmd.Output()
+			syncOut, err := syncCmd.Output()
 
 			if err != nil {
 				// If this happens over and over, eventually the uptime robot heartbeat will fail
 				// at that point, we'll check why this is failing, so no need to keep track of repeated errors here
 				log.Printf("Error running sync command: %s\n", err.Error())
+				time.Sleep(loopDelay)
+				continue
+			}
+
+			if syncOutputIndicatesError(syncOut) {
+				log.Printf("Error running sync command: %s\n", strings.TrimSpace(string(syncOut)))
 				time.Sleep(loopDelay)
 				continue
 			}
@@ -487,4 +493,18 @@ func getJSONFilePath() string {
 	file := viper.GetString("json-filename")
 
 	return path.Join(dir, file)
+}
+
+func syncOutputIndicatesError(output []byte) bool {
+	const outdatedConfigMessage = "Configuration is outdated, please update it with command cic update_config"
+	for _, line := range strings.Split(string(output), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		if line != outdatedConfigMessage {
+			return true
+		}
+	}
+	return false
 }
