@@ -127,18 +127,7 @@ var rootCmd = &cobra.Command{
 			if chiaRootSet {
 				syncCmd.Env = append(syncCmd.Env, fmt.Sprintf("CHIA_ROOT=%s", chiaRoot))
 			}
-			syncOut, err := syncCmd.Output()
-
-			if err != nil {
-				// If this happens over and over, eventually the uptime robot heartbeat will fail
-				// at that point, we'll check why this is failing, so no need to keep track of repeated errors here
-				log.Printf("Error running sync command: %s\n", err.Error())
-				time.Sleep(loopDelay)
-				continue
-			}
-
-			if syncOutputIndicatesError(syncOut) {
-				log.Printf("Error running sync command: %s\n", strings.TrimSpace(string(syncOut)))
+			if !runSyncCommand(syncCmd) {
 				time.Sleep(loopDelay)
 				continue
 			}
@@ -495,16 +484,22 @@ func getJSONFilePath() string {
 	return path.Join(dir, file)
 }
 
-func syncOutputIndicatesError(output []byte) bool {
-	const outdatedConfigMessage = "Configuration is outdated, please update it with command cic update_config"
-	for _, line := range strings.Split(string(output), "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" {
-			continue
+func runSyncCommand(syncCmd *exec.Cmd) bool {
+	syncOut, err := syncCmd.Output()
+	syncText := strings.TrimSpace(string(syncOut))
+
+	if err != nil {
+		// If this happens over and over, eventually the uptime robot heartbeat will fail
+		// at that point, we'll check why this is failing, so no need to keep track of repeated errors here
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
+			syncText = strings.TrimSpace(syncText + "\n" + string(exitErr.Stderr))
 		}
-		if line != outdatedConfigMessage {
-			return true
-		}
+		log.Printf("Error running sync command: %s: %s\n", err.Error(), syncText)
+		return false
 	}
-	return false
+	if syncText != "" {
+		log.Printf("Sync command output: %s\n", syncText)
+	}
+	return true
 }
