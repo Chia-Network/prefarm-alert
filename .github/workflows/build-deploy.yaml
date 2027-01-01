@@ -13,16 +13,73 @@ permissions:
   contents: read
   packages: write
 
+concurrency:
+  group: "build-deploy-${{ github.ref }}"
+  cancel-in-progress: false
+
 jobs:
   package:
     uses: Chia-Network/actions/.github/workflows/docker-build.yaml@main
     with:
       docker-platforms: 'linux/amd64'
 
+  resolve-digest:
+    name: Resolve image digest
+    needs:
+      - package
+    runs-on: ubuntu-latest
+    outputs:
+      digest: ${{ steps.resolve.outputs.digest }}
+    steps:
+      - name: Resolve digest from GHCR
+        id: resolve
+        shell: bash
+        env:
+          GHCR_USERNAME: ${{ github.actor }}
+          GHCR_TOKEN: ${{ github.token }}
+          IMAGE_TAG: "sha-${{ github.sha }}"
+        run: |
+          set -euo pipefail
+
+          token="$(
+            curl --fail --silent --show-error --config - \
+              "https://ghcr.io/token?service=ghcr.io&scope=repository:chia-network/prefarm-alert:pull" <<EOF \
+              | python3 -c 'import json, sys; print(json.load(sys.stdin)["token"])'
+          user = "${GHCR_USERNAME}:${GHCR_TOKEN}"
+          EOF
+          )"
+
+          headers="$(
+            curl --fail --silent --show-error --config - \
+              --output /dev/null --dump-header - \
+              --header 'Accept: application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json' \
+              "https://ghcr.io/v2/chia-network/prefarm-alert/manifests/${IMAGE_TAG}" <<EOF
+          header = "Authorization: Bearer ${token}"
+          EOF
+          )"
+
+          digest="$(
+            printf '%s\n' "$headers" \
+              | tr -d '\r' \
+              | (grep -i '^docker-content-digest:' || true) \
+              | head -n 1 \
+              | cut -d: -f2- \
+              | tr -d '[:space:]'
+          )"
+
+          if [[ ! "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]; then
+            echo "Failed to resolve a valid digest for ${IMAGE_TAG}" >&2
+            exit 1
+          fi
+
+          echo "Resolved ${IMAGE_TAG} to ${digest}"
+          echo "digest=${digest}" >> "$GITHUB_OUTPUT"
+
   deploy:
     name: Deploy ${{ matrix.singleton.name }}
     needs:
       - package
+      - resolve-digest
     runs-on: [k8s-public-fmt]
     container:
       image: registry.gitlab.com/cmmarslender/kubectl-helm:v3
@@ -91,7 +148,7 @@ jobs:
 
       - uses: Chia-Network/actions/helm/deploy@main
         env:
-          DOCKER_TAG: "sha-${{ github.sha }}"
+          DOCKER_TAG: "sha-${{ github.sha }}@${{ needs.resolve-digest.outputs.digest }}"
           SINGLETON_NAME: "${{ matrix.singleton.name }}"
         with:
           namespace: "prefarm-alert-${{ matrix.singleton.name }}"
@@ -99,3 +156,10 @@ jobs:
           helm_chart_repo: "https://chia-network.github.io/helm-charts"
           helm_chart: "generic"
           helm_values: "./k8s/mainnet-singletons.yaml"
+
+      - name: Verify deployment rollout health
+        shell: sh
+        run: |
+          sh .github/scripts/deployment-health-gate.sh \
+            "prefarm-alert-${{ matrix.singleton.name }}" \
+            "prefarm-alert-${{ matrix.singleton.name }}-generic"
