@@ -1,5 +1,8 @@
 #!/bin/sh
 # Verify a deployment rollout and then observe pod stability for a short window.
+# Restart counts are baselined per pod and container at the start of the window:
+# the window fails on restarts that occur during the stability window, while
+# previous restarts in an otherwise healthy pod are allowed.
 set -u
 
 NAMESPACE="${1:-}"
@@ -12,6 +15,9 @@ RESOLVED_RS_UID=""
 RESOLVED_RS_HASH=""
 RESOLVED_DESIRED="0"
 RESOLVED_PODS_JSON="[]"
+BASELINE_FILE=""
+
+trap 'if [ -n "$BASELINE_FILE" ]; then rm -f "$BASELINE_FILE" || true; fi' 0
 
 if [ -z "$NAMESPACE" ] || [ -z "$DEPLOYMENT" ]; then
   echo "usage: $0 <namespace> <deployment>" >&2
@@ -110,59 +116,105 @@ check_once() {
     return 1
   fi
 
-  result=$(printf '%s' "$RESOLVED_PODS_JSON" | jq -c '
+  # Compare restart counts to the window baseline; new containers are recorded
+  # at their first observed count unless they are in a bad waiting state.
+  if [ -z "$BASELINE_FILE" ] || [ ! -r "$BASELINE_FILE" ]; then
+    echo "Baseline state file for ${NAMESPACE}/${DEPLOYMENT} is not available" >&2
+    return 1
+  fi
+  baseline_json=$(jq -c 'if type == "object" then . else error("baseline state is not an object") end' "$BASELINE_FILE") || {
+    echo "Failed to read baseline state for ${NAMESPACE}/${DEPLOYMENT}" >&2
+    return 1
+  }
+
+  combined=$(printf '%s' "$RESOLVED_PODS_JSON" | jq -c --argjson baseline "$baseline_json" '
     def bad_waiting:
       ["CrashLoopBackOff", "ImagePullBackOff", "ErrImagePull", "CreateContainerConfigError"];
-    def pod_issues:
-      . as $pod
+    def pod_key:
+      (.metadata.uid // "") as $uid
+      | if $uid != "" then $uid else (.metadata.name // "unknown") end;
+    def container_entries($pod):
+      ((($pod.status.containerStatuses // [])[] | {kind: "main", status: .}),
+       (($pod.status.initContainerStatuses // [])[] | {kind: "init", status: .}));
+    def base_count($old; $pk; $kind; $c):
+      ($old[$pk][$kind][($c.name // "?")]) as $b
+      | if $b == null then 0 else $b end;
+    ($baseline // {}) as $old
+    | .
+    | (reduce (.[] as $pod
+        | ($pod | pod_key) as $pk
+        | container_entries($pod)
+        | {pk: $pk, entry: .}) as $item
+        ($old;
+          ($item.entry.status.name // "?") as $cn
+          | if (.[$item.pk][$item.entry.kind][$cn] == null)
+               and ((bad_waiting | index($item.entry.status.state.waiting.reason // "")) == null)
+            then .[$item.pk][$item.entry.kind][$cn] = ($item.entry.status.restartCount // 0)
+            else .
+            end)) as $new_baseline
+    | . as $pods
+    | [ $pods[]
+      | . as $pod
+      | ($pod | pod_key) as $pk
       | ($pod.status.containerStatuses // []) as $main
       | ($pod.status.initContainerStatuses // []) as $init
-      | [
-          (if ($pod.status.phase // "") != "Running"
-            then "phase=\($pod.status.phase // "unknown")" else empty end),
-          (if ([($pod.status.conditions // [])[]
-                | select(.type == "Ready" and .status == "True")] | length) > 0
-            then empty else "pod not Ready" end),
-          (if (($pod.spec.containers // []) | length) > ($main | length)
-            then "missing main container statuses" else empty end),
-          (if ($main | length) == 0
-            then "no main container statuses" else empty end),
-          ($main[]
-            | . as $c
-            | if ($c.restartCount // 0) > 0
-              then "main container \($c.name // "?") restartCount=\($c.restartCount)"
-              else empty end),
-          ($main[]
-            | . as $c
-            | if (bad_waiting | index($c.state.waiting.reason // "")) != null
-              then "main container \($c.name // "?") waiting=\($c.state.waiting.reason)"
-              else empty end),
-          ($main[]
-            | . as $c
-            | if $c.ready != true
-              then "main container \($c.name // "?") not ready"
-              else empty end),
-          ($init[]
-            | . as $c
-            | if ($c.restartCount // 0) > 0
-              then "init container \($c.name // "?") restartCount=\($c.restartCount)"
-              else empty end),
-          ($init[]
-            | . as $c
-            | if (bad_waiting | index($c.state.waiting.reason // "")) != null
-              then "init container \($c.name // "?") waiting=\($c.state.waiting.reason)"
-              else empty end)
-        ];
-    [ .[]
-      | {name: (.metadata.name // "unknown"), issues: pod_issues}
+      | {
+          name: ($pod.metadata.name // "unknown"),
+          issues: [
+            (if ($pod.status.phase // "") != "Running"
+              then "phase=\($pod.status.phase // "unknown")" else empty end),
+            (if ([($pod.status.conditions // [])[]
+                  | select(.type == "Ready" and .status == "True")] | length) > 0
+              then empty else "pod not Ready" end),
+            (if (($pod.spec.containers // []) | length) > ($main | length)
+              then "missing main container statuses" else empty end),
+            (if ($main | length) == 0
+              then "no main container statuses" else empty end),
+            ($main[]
+              | . as $c
+              | if ($c.restartCount // 0) > base_count($new_baseline; $pk; "main"; $c)
+                then "main container \($c.name // "?") restartCount=\($c.restartCount)"
+                else empty end),
+            ($main[]
+              | . as $c
+              | if (bad_waiting | index($c.state.waiting.reason // "")) != null
+                then "main container \($c.name // "?") waiting=\($c.state.waiting.reason)"
+                else empty end),
+            ($main[]
+              | . as $c
+              | if $c.ready != true
+                then "main container \($c.name // "?") not ready"
+                else empty end),
+            ($init[]
+              | . as $c
+              | if ($c.restartCount // 0) > base_count($new_baseline; $pk; "init"; $c)
+                then "init container \($c.name // "?") restartCount=\($c.restartCount)"
+                else empty end),
+            ($init[]
+              | . as $c
+              | if (bad_waiting | index($c.state.waiting.reason // "")) != null
+                then "init container \($c.name // "?") waiting=\($c.state.waiting.reason)"
+                else empty end)
+          ]
+        }
     ] as $reports
     | {
-        healthy: ([$reports[] | select((.issues | length) == 0)] | length),
-        issues: [$reports[]
-          | select((.issues | length) > 0)
-          | "\(.name): \(.issues | join("; "))"]
+        baseline: $new_baseline,
+        result: {
+          healthy: ([$reports[] | select((.issues | length) == 0)] | length),
+          issues: [$reports[]
+            | select((.issues | length) > 0)
+            | "\(.name): \(.issues | join("; "))"]
+        }
       }
   ') || return 1
+
+  new_baseline=$(printf '%s' "$combined" | jq -c '.baseline') || return 1
+  result=$(printf '%s' "$combined" | jq -c '.result') || return 1
+  printf '%s\n' "$new_baseline" > "$BASELINE_FILE" || {
+    echo "Failed to write baseline state for ${NAMESPACE}/${DEPLOYMENT}" >&2
+    return 1
+  }
 
   healthy=$(printf '%s' "$result" | jq -r '.healthy') || return 1
   echo "Health check: ${healthy}/${RESOLVED_DESIRED} healthy current pods (ReplicaSet ${RESOLVED_RS_NAME})"
@@ -231,6 +283,15 @@ gate() {
     echo "Rollout of deployment/${DEPLOYMENT} in ${NAMESPACE} did not complete" >&2
     return 1
   fi
+
+  BASELINE_FILE=$(mktemp) || {
+    echo "Failed to create baseline state for ${NAMESPACE}/${DEPLOYMENT}" >&2
+    return 1
+  }
+  printf '%s\n' '{}' > "$BASELINE_FILE" || {
+    echo "Failed to initialize baseline state for ${NAMESPACE}/${DEPLOYMENT}" >&2
+    return 1
+  }
 
   if ! check_once; then
     return 1
