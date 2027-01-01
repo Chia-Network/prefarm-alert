@@ -13,6 +13,10 @@ permissions:
   contents: read
   packages: write
 
+concurrency:
+  group: "build-deploy-${{ github.ref }}"
+  cancel-in-progress: false
+
 jobs:
   package:
     uses: Chia-Network/actions/.github/workflows/docker-build.yaml@main
@@ -152,3 +156,10 @@ jobs:
           helm_chart_repo: "https://chia-network.github.io/helm-charts"
           helm_chart: "generic"
           helm_values: "./k8s/mainnet-singletons.yaml"
+
+      - name: Verify deployment rollout health
+        shell: sh
+        run: |
+          sh .github/scripts/deployment-health-gate.sh \
+            "prefarm-alert-${{ matrix.singleton.name }}" \
+            "prefarm-alert-${{ matrix.singleton.name }}-generic"
