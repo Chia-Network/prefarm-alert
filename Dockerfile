@@ -4,12 +4,13 @@ COPY . /app
 WORKDIR /app
 RUN make build
 
-# Old versions of chia-blockchain don't work with Trixie, and the custody tools depend on a pretty old version
-FROM chianetwork/chia-docker:2.5.4
+# chia-internal-custody requires chia-blockchain 2.7.6
+FROM chianetwork/chia-docker:2.7.6
 
 # Add internal-custody to the venv provided by chia-docker
 RUN . /chia-blockchain/venv/bin/activate && \
-    pip install --extra-index-url https://pypi.chia.net/simple/ chia-internal-custody
+    pip install --extra-index-url https://pypi.chia.net/simple/ chia-internal-custody && \
+    cic --help > /dev/null && python -m pip check
 
 COPY --from=builder /app/bin/prefarm-alert /prefarm-alert
 
