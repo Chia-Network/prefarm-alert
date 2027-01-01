@@ -127,12 +127,7 @@ var rootCmd = &cobra.Command{
 			if chiaRootSet {
 				syncCmd.Env = append(syncCmd.Env, fmt.Sprintf("CHIA_ROOT=%s", chiaRoot))
 			}
-			_, err = syncCmd.Output()
-
-			if err != nil {
-				// If this happens over and over, eventually the uptime robot heartbeat will fail
-				// at that point, we'll check why this is failing, so no need to keep track of repeated errors here
-				log.Printf("Error running sync command: %s\n", err.Error())
+			if !runSyncCommand(syncCmd) {
 				time.Sleep(loopDelay)
 				continue
 			}
@@ -487,4 +482,24 @@ func getJSONFilePath() string {
 	file := viper.GetString("json-filename")
 
 	return path.Join(dir, file)
+}
+
+func runSyncCommand(syncCmd *exec.Cmd) bool {
+	syncOut, err := syncCmd.Output()
+	syncText := strings.TrimSpace(string(syncOut))
+
+	if err != nil {
+		// If this happens over and over, eventually the uptime robot heartbeat will fail
+		// at that point, we'll check why this is failing, so no need to keep track of repeated errors here
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
+			syncText = strings.TrimSpace(syncText + "\n" + string(exitErr.Stderr))
+		}
+		log.Printf("Error running sync command: %s: %s\n", err.Error(), syncText)
+		return false
+	}
+	if syncText != "" {
+		log.Printf("Sync command output: %s\n", syncText)
+	}
+	return true
 }
